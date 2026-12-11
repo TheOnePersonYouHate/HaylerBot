@@ -2,6 +2,12 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+deploy/secrets.env
+logs/
+*.log
+*.tmp
+dist/
 ship_state.json
 chronicle.json
 .git/

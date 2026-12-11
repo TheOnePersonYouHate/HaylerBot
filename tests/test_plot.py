@@ -73,7 +73,10 @@ def test_seaman_cannot_via_apply():
         bot.config.STATE_FILE = str(Path(tmp) / "ship.json")
         bot.config.PLOT_FILE = str(Path(tmp) / "plot.json")
         try:
-            bot.apply_update(cs, {"notes": "three hostile aircraft, bearing 120"}, "Seaman")
+            bot.apply_update(
+                cs, {"notes": "three hostile aircraft, bearing 120"}, "Seaman",
+                player_text="*three hostile aircraft, bearing 120*",
+            )
             check("seaman notes stick on ship", "hostile" in cs.ship.notes)
             check("seaman does not write the plot", cs.plot.contacts == [])
             bot.apply_update(cs, {"notes": "three hostile aircraft, bearing 120"}, "Lieutenant")

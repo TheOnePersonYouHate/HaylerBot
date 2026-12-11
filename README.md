@@ -54,7 +54,7 @@ Full command list: **[COMMANDS.md](COMMANDS.md)**.
 | Command | What it does |
 |---|---|
 | `/plot` or `!plot` | Show the CIC plot |
-| `/plot action:clear` or `!plot clear` | Wipe the plot (Manage Messages or an officer) |
+| `/plot action:clear` or `!plot clear` | Wipe the plot (Manage Messages, a configured officer/admin role, or an officer rank) |
 | `/pin add` / `list` / `remove` | Short facts the watch keeps (edits need the same gate) |
 | `/status` | Ship, pending waits, plot |
 | `/crew` | NPCs and how to address them |
@@ -67,7 +67,7 @@ On a host Discord server, an admin may need to enable new slash commands under *
 ## Setup
 
 1. Create a Discord application. Enable **Message Content Intent**. Invite the bot with `bot` + `applications.commands` and permission to **Manage Webhooks**.
-2. Copy `.env.example` to `.env`. Set `DISCORD_TOKEN` and `RP_CHANNEL_ID` (one or more channel IDs).
+2. Copy `.env.example` to `.env`. Set `DISCORD_TOKEN` and `RP_CHANNEL_ID` (one or more channel IDs). Optional: `OFFICER_ROLE_IDS` and `ADMIN_ROLE_IDS` if your officer roles are not named like Navy ranks. `LLM_USER_COOLDOWN` and `LLM_CHANNEL_COOLDOWN` default to 8s and 2s.
 3. Optional local brain: [LM Studio](https://lmstudio.ai) on `http://127.0.0.1:1234/v1`.
 4. Optional cloud fallback: `XAI_API_KEY` in `.env`.
 5. Install and run:
@@ -91,7 +91,8 @@ Human players are listed under `players:` (Discord user ID and/or username → r
 
 ## Design rules (short)
 
-- **Code owns the ship.** The model proposes; helm and GQ are refused unless the speaker is warrant+.
+- **Code owns the ship.** The model proposes; helm and GQ are refused unless the speaker is warrant+ (or has `OFFICER_ROLE_IDS`). Crew answering crew cannot change the ship. A down model is a short dead-air line; the detail stays in the log.
+- **Commands stay in the RP channel.** `!plot` still shows the plot there for testers. Clearing the plot, pins, or the ship's log needs an officer, a configured role ID, or Manage Messages.
 - **Earshot is real.** A shout in CIC does not reach the main deck. 1MC / 21MC / a station hail does.
 - **Narration is fact.** `*three friendly aircraft, bearing 045*` is what is happening. The plot stores it.
 - **Scrollback is not memory.** History is a short window for voice. Plot, pins, pending actions, locations, and the ship's log are what survive. A short scene seed is restored on boot so the watch does not open on silence.

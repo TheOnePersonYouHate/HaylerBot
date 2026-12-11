@@ -77,7 +77,10 @@ def test_apply_update():
             check("seaman cannot change heading", cs.ship.heading == 90)
             check("seaman cannot change speed", cs.ship.speed == 10)
 
-            bot.apply_update(cs, {"notes": "three friendlies, bearing 045"}, "Seaman")
+            bot.apply_update(
+                cs, {"notes": "three friendlies, bearing 045"}, "Seaman",
+                player_text="*three friendlies, bearing 045*",
+            )
             check("seaman notes still apply", "friendlies" in cs.ship.notes)
 
             bot.apply_update(cs, {"heading": 270, "speed": 20, "alert": "general quarters"}, "Lieutenant")
