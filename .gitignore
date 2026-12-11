@@ -1,11 +1,27 @@
 .venv/
 .venv-*/
+venv/
 __pycache__/
 *.pyc
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets. .env.example stays tracked; everything else named .env* does not.
 .env
+.env.*
+!.env.example
+deploy/secrets.env
+deploy/secrets.env.*
+
 CONTINUE_HERE.md
 PROJECT_STATUS.md
 CHANGES_*.md
+
+# Runtime state (any directory). Corrupt copies are quarantined beside them.
 ship_state.json
 chronicle.json
 pending.json
@@ -14,13 +30,23 @@ plot.json
 player_locations.json
 pins.json
 scene.json
-deploy/oracle-cloud-init.sh
-bot.log*
 *.corrupt
+*.tmp
+*.bak
+
+# Logs
+*.log
+bot.log*
+logs/
+
+# Local build output. Files already tracked under build/ stay in git.
 dist/
+build/
 .build-work/
 .venv-build/
-.env.*
-!.env.example
+
+# Generated cloud-init may contain secrets if you opted in with --secrets-file.
+deploy/oracle-cloud-init.sh
+
 .DS_Store
 .iconwork/

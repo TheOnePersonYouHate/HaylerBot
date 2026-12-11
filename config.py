@@ -35,6 +35,41 @@ def _require(name: str) -> str:
     return value
 
 
+def _non_negative_float(name: str, default: str) -> float:
+    raw = os.getenv(name, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"{name} must be a number of seconds.") from None
+    if value < 0:
+        raise SystemExit(f"{name} must be >= 0.")
+    return value
+
+
+def _int_env(name: str, default: str, *, minimum: int) -> int:
+    raw = os.getenv(name, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"{name} must be an integer.") from None
+    if value < minimum:
+        raise SystemExit(f"{name} must be >= {minimum}.")
+    return value
+
+
+def _id_set(name: str) -> set:
+    """Comma-separated Discord snowflakes. Empty is fine. Bad tokens fail startup."""
+    out = set()
+    raw = os.getenv(name, "")
+    for part in raw.replace(" ", "").split(","):
+        if not part:
+            continue
+        if not part.lstrip("-").isdigit():
+            raise SystemExit(f"{name} must be comma-separated Discord role IDs.")
+        out.add(int(part))
+    return out
+
+
 # --- Discord ---
 DISCORD_TOKEN = _require("DISCORD_TOKEN")
 
@@ -101,3 +136,23 @@ SCENE_FILE = _under_base(os.getenv("SCENE_FILE", "scene.json"))
 # Minimum seconds between user-triggered LLM memory calls (/recap and /pin extract).
 # Idle and shutdown recap are not gated; they are how the scene seed gets written.
 MEMORY_LLM_COOLDOWN = int(os.getenv("MEMORY_LLM_COOLDOWN", "120"))
+
+# Per-user and per-channel gaps between player-triggered LLM calls (replies,
+# continuity checks, /recap, /pin extract). One message that hails several
+# crew is one turn. 0 disables that axis. Idle and shutdown recap are exempt.
+LLM_USER_COOLDOWN = _non_negative_float("LLM_USER_COOLDOWN", "8")
+LLM_CHANNEL_COOLDOWN = _non_negative_float("LLM_CHANNEL_COOLDOWN", "2")
+
+# Discord role snowflakes. When a member has one of these roles they pass the
+# officer/admin command check even if the role is not named like a Navy rank.
+# Rank-name matching (Warrant and above) stays on as a fallback either way.
+# OFFICER_ROLE_IDS may also give the helm orders. ADMIN_ROLE_IDS may clear
+# plot / pins / the ship's log, and does not by itself steer the ship.
+OFFICER_ROLE_IDS = _id_set("OFFICER_ROLE_IDS")
+ADMIN_ROLE_IDS = _id_set("ADMIN_ROLE_IDS")
+
+# Model-proposed ship notes longer than this are dropped, not truncated into
+# the status block. Ordered speed above this is dropped (a cruiser's sea speed
+# sits well under it; raise the cap if a scene truly needs more).
+SHIP_NOTES_MAX = _int_env("SHIP_NOTES_MAX", "240", minimum=40)
+SHIP_MAX_SPEED = _int_env("SHIP_MAX_SPEED", "40", minimum=1)

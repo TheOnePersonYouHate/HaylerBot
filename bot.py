@@ -22,6 +22,7 @@ from discord.ext import commands
 import brain
 import config
 from brain import npc_respond
+from limits import LlmLimiter, busy_line
 from memory import (
     Pinboard, history_for_recap, is_noisy_residue, load_pinboards, save_pinboards,
     scene_blob, scene_lines,
@@ -38,6 +39,36 @@ from plot import Plot, load_plots, save_plots
 from ship import ShipState, load_maps, load_states, load_texts, save_maps, save_states, save_texts
 
 log = logging.getLogger("naval_bot")
+llm_limiter = LlmLimiter()
+
+# Spoken lines longer than this, or that look like a traceback / API error,
+# are logged and replaced. Discord's own cap is 2000; the 1MC call fits well under this.
+_MAX_SPOKEN = 1500
+_LEAK_MARKERS = (
+    "traceback (most recent call last)",
+    "apiconnectionerror",
+    "apitimeouterror",
+    "ratelimiterror",
+    "authenticationerror",
+    "no llm backend available",
+    "discord_token",
+    "xai_api_key",
+    "llm_api_key",
+    "invalid_api_key",
+)
+_NOTE_WORD = re.compile(r"[a-z0-9]{4,}")
+# Junior notes may record the scene. They may not smuggle helm or GQ through the notes field.
+_NOTE_CONTROL = re.compile(
+    r"\b(?:heading|course|speed|knots?|general quarters|battle stations|gq|flank|all ahead)\b",
+    re.I,
+)
+_ALERT_WORDS = {
+    "normal": "normal",
+    "alert": "alert",
+    "general quarters": "general quarters",
+    "gq": "general quarters",
+    "battle stations": "general quarters",
+}
 
 intents = discord.Intents.default()
 intents.message_content = True  # privileged: enable in the Developer Portal
@@ -127,7 +158,14 @@ class CrewBot(commands.Bot):
         await super().close()
 
 
-bot = CrewBot(command_prefix="!", intents=intents, help_command=None)
+class HaylerTree(discord.app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # Every slash command, including /plot. discord.py calls this method;
+        # it is not a decorator.
+        return await _slash_only_in_rp(interaction)
+
+
+bot = CrewBot(command_prefix="!", intents=intents, help_command=None, tree_cls=HaylerTree)
 
 
 @dataclass
@@ -295,17 +333,190 @@ def clear_chronicle(cs: ChannelState) -> None:
     save_texts(_logs, config.LOG_FILE)
 
 
-def can_manage_memory(member) -> bool:
-    """Plot/pin/chronicle clears and pin edits: Manage Messages, or an officer rank.
+def _role_ids(member) -> set:
+    found = set()
+    for role in getattr(member, "roles", None) or []:
+        rid = getattr(role, "id", None)
+        if isinstance(rid, bool):
+            continue
+        if isinstance(rid, int):
+            found.add(rid)
+    return found
 
-    Stricter than Send Messages. Checked at runtime so an officer whose Discord
-    role is not Manage Messages can still use the command (default_permissions
-    would hide it from them).
+
+def _has_role_id(member, ids: set) -> bool:
+    return bool(ids) and bool(_role_ids(member) & ids)
+
+
+def member_may_order(member) -> bool:
+    """Helm, GQ, and officer command authority.
+
+    A configured OFFICER_ROLE_IDS hit wins. Otherwise the Discord role *name*
+    still has to be a warrant-or-above rank, so an existing server keeps working
+    with OFFICER_ROLE_IDS left blank.
     """
-    perms = getattr(member, "guild_permissions", None)
-    if perms is not None and getattr(perms, "manage_messages", False):
+    if _has_role_id(member, config.OFFICER_ROLE_IDS):
         return True
     return can_order_ship(_speaker_rank(member))
+
+
+def can_manage_memory(member) -> bool:
+    """Plot/pin/chronicle clears and pin edits.
+
+    Manage Messages, Administrator, a configured officer or admin role ID, or
+    an officer rank by role name. Stricter than Send Messages, and checked at
+    runtime so an officer whose Discord role is not Manage Messages can still
+    use the command (default_permissions would hide it from them).
+    ADMIN_ROLE_IDS may clear state. It does not by itself steer the ship.
+    """
+    perms = getattr(member, "guild_permissions", None)
+    if perms is not None and (
+        getattr(perms, "manage_messages", False) or getattr(perms, "administrator", False)
+    ):
+        return True
+    if _has_role_id(member, config.OFFICER_ROLE_IDS | config.ADMIN_ROLE_IDS):
+        return True
+    return can_order_ship(_speaker_rank(member))
+
+
+def in_rp_channel(channel_id) -> bool:
+    """True when this Discord channel is one the crew are configured to stand watch in."""
+    try:
+        return int(channel_id) in config.RP_CHANNEL_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+_RP_ONLY = "The crew only take commands in the RP channel."
+_MEMORY_DENIED = "That needs Manage Messages or an officer rank."
+
+
+def slash_block_reason(channel_id) -> str | None:
+    """Ephemeral refusal for a slash command outside the RP channels, else None."""
+    if in_rp_channel(channel_id):
+        return None
+    return _RP_ONLY
+
+
+def plot_command_result(channel_id, action, member) -> str | None:
+    """Prefix `!plot` result. None means stay silent (wrong channel).
+
+    Showing the plot stays open to testers in the RP channel. Clearing it does not.
+    """
+    if not in_rp_channel(channel_id):
+        return None
+    return _apply_plot_action(channel_state(channel_id), action, member)
+
+
+def take_llm_slot(user_id: int, channel_id: int, turn: dict | None = None) -> float:
+    """Reserve one LLM turn for this user and channel.
+
+    A second call with the same `turn` dict is free (several crew, one message).
+    Returns seconds still left, or 0 when this turn may call the model.
+    """
+    if turn is None:
+        turn = {}
+    if turn.get("paid"):
+        return 0.0
+    denied = turn.get("denied")
+    if denied:
+        return float(denied)
+    wait = llm_limiter.allow(int(user_id), int(channel_id))
+    if wait > 0:
+        turn["denied"] = wait
+        log.info("llm cooldown user=%s channel=%s wait=%.1fs", user_id, channel_id, wait)
+        return wait
+    turn["paid"] = True
+    return 0.0
+
+
+def player_failure_message(display_name: str) -> str:
+    """What players see when a reply cannot be posted. Details stay in the log."""
+    name = re.sub(r"[^\w .'-]", "", display_name or "")
+    name = re.sub(r"\s+", " ", name).strip()
+    if not name or len(name) > 60:
+        name = "the watch"
+    return f"*(The circuit to {name} just went dead air.)*"
+
+
+def sanitize_spoken(text) -> str | None:
+    """A line safe to post as an NPC. None means log it and show a generic failure."""
+    if not isinstance(text, str):
+        return None
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return "..."
+    if len(cleaned) > _MAX_SPOKEN:
+        return None
+    low = cleaned.lower()
+    if any(mark in low for mark in _LEAK_MARKERS):
+        return None
+    return cleaned
+
+
+def _parse_int(value):
+    """Integer from model JSON. Rejects bools (they are ints) and junk."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip() or ""):
+        return int(value.strip())
+    return None
+
+
+def _brief(value) -> str:
+    text = repr(value)
+    if len(text) > 48:
+        return text[:48] + "..."
+    return text
+
+
+def sanitize_notes(value) -> str | None:
+    """One-line situational note, or None if it should not touch the ship."""
+    if not isinstance(value, str):
+        return None
+    chars = []
+    for ch in value:
+        if ch in "\n\r\t":
+            chars.append(" ")
+        elif ord(ch) >= 32 and ord(ch) != 127 and ch != "`":
+            chars.append(ch)
+    text = re.sub(r"<@!?\d+>", "", "".join(chars))
+    text = re.sub(r"@everyone|@here", "", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if len(text) > int(config.SHIP_NOTES_MAX):
+        return None
+    return text
+
+
+def notes_grounded(note: str, player_text: str) -> bool:
+    """True when a junior note echoes the line the player actually typed."""
+    words = set(_NOTE_WORD.findall((note or "").lower()))
+    if not words:
+        return False
+    blob = (player_text or "").lower()
+    return any(word in blob for word in words)
+
+
+def ship_mutation_policy(speaker_rank: str, *, from_player: bool,
+                         allow_control: bool | None = None) -> tuple:
+    """(may change helm/alert, may write notes).
+
+    Crew answering crew never changes the ship. The model is not an officer
+    just because the NPC it is speaking for holds a rank.
+    """
+    if not from_player:
+        return False, False
+    if allow_control is None:
+        allow_control = can_order_ship(speaker_rank)
+    return bool(allow_control), True
 
 
 def memory_llm_wait(cs: ChannelState) -> int:
@@ -382,12 +593,22 @@ async def speak(cs: ChannelState, channel, npc, text: str) -> bool:
         return False
 
 
-def apply_update(cs: ChannelState, update: dict, speaker_rank: str = "") -> None:
-    """Apply a model-proposed ship-state change. Helm / GQ / alert require an officer."""
-    if not update:
+def apply_update(cs: ChannelState, update: dict, speaker_rank: str = "", *,
+                 allow_control: bool | None = None, allow_notes: bool = True,
+                 player_text: str | None = None) -> None:
+    """Apply a model-proposed ship-state change.
+
+    Helm / GQ / alert require an officer (rank name, or the caller passing
+    allow_control from a configured officer role). Notes are length-capped and
+    stripped. A speaker who cannot order the ship may only record a note that
+    echoes their own line, and may not smuggle course, speed, or GQ into it.
+    """
+    if not update or not isinstance(update, dict):
         return
     update = dict(update)
-    if not can_order_ship(speaker_rank):
+    if allow_control is None:
+        allow_control = can_order_ship(speaker_rank)
+    if not allow_control:
         blocked = [k for k in ("heading", "speed", "alert") if update.get(k) not in (None, "")]
         for k in blocked:
             update.pop(k, None)
@@ -395,21 +616,51 @@ def apply_update(cs: ChannelState, update: dict, speaker_rank: str = "") -> None
             log.info("refused ship-control update %s from rank %r", blocked, speaker_rank or "(unknown)")
     ship = cs.ship
     changed = False
-    if update.get("heading") is not None:
-        ship.heading = int(update["heading"]) % 360
-        changed = True
-    if update.get("speed") is not None:
-        ship.speed = max(0, int(update["speed"]))
-        changed = True
-    if update.get("alert"):
-        ship.alert = str(update["alert"])
-        changed = True
-    if update.get("notes"):
-        ship.notes = str(update["notes"])
-        changed = True
-        # Officers may write the plot; junior enlisted cannot invent tracks.
-        if can_order_ship(speaker_rank) and cs.plot.ingest(str(update["notes"]), source=speaker_rank or "officer"):
-            save_plot(cs)
+    if "heading" in update and update.get("heading") not in (None, ""):
+        heading = _parse_int(update.get("heading"))
+        if heading is None or heading < -360 or heading > 720:
+            log.info("refused heading %s", _brief(update.get("heading")))
+        else:
+            ship.heading = heading % 360
+            changed = True
+    if "speed" in update and update.get("speed") not in (None, ""):
+        speed = _parse_int(update.get("speed"))
+        if speed is None or speed < 0 or speed > int(config.SHIP_MAX_SPEED):
+            log.info("refused speed %s", _brief(update.get("speed")))
+        else:
+            ship.speed = speed
+            changed = True
+    if update.get("alert") not in (None, ""):
+        alert = _ALERT_WORDS.get(str(update.get("alert")).strip().lower())
+        if alert is None:
+            log.info("refused alert %s", _brief(update.get("alert")))
+        else:
+            ship.alert = alert
+            changed = True
+    if update.get("notes") not in (None, ""):
+        notes = None
+        if not allow_notes:
+            log.info("refused ship notes (this turn cannot write notes)")
+        else:
+            raw_notes = update.get("notes")
+            notes = sanitize_notes(raw_notes)
+            if notes is None:
+                log.info(
+                    "refused ship notes (empty, too long, or not text; max %s)",
+                    config.SHIP_NOTES_MAX,
+                )
+            elif not allow_control and _NOTE_CONTROL.search(notes):
+                log.info("refused ship notes (control language from a non-officer)")
+                notes = None
+            elif not allow_control and not notes_grounded(notes, player_text or ""):
+                log.info("refused ship notes (not grounded in the player's line)")
+                notes = None
+        if notes:
+            ship.notes = notes
+            changed = True
+            # Officers may write the plot; junior enlisted cannot invent tracks.
+            if allow_control and cs.plot.ingest(notes, source=speaker_rank or "officer"):
+                save_plot(cs)
     if changed:
         _ship_states[cs.channel_id] = ship
         save_states(_ship_states, config.STATE_FILE)
@@ -439,8 +690,20 @@ def speaker_for(member) -> str:
 
 
 def authority_for(member) -> str:
-    """Chain-of-command note describing what this speaker is authorised to order."""
-    return authority_note(_speaker_rank(member))
+    """Chain-of-command note describing what this speaker is authorised to order.
+
+    A configured officer role ID counts even when the role is not named like a
+    Navy rank. The rank name is still what the crew call them.
+    """
+    rank = _speaker_rank(member)
+    if _has_role_id(member, config.OFFICER_ROLE_IDS) and not can_order_ship(rank):
+        who = rank or "an officer"
+        return (
+            f"The speaker is {who} -- a designated OFFICER with command authority. "
+            "They may direct the ship: set or secure General Quarters and other alert states, order "
+            "course, speed, and helm/engine changes, and employ weapons. Carry out their lawful orders."
+        )
+    return authority_note(rank)
 
 
 def _senior_in_space(cs: ChannelState, space: str):
@@ -450,7 +713,8 @@ def _senior_in_space(cs: ChannelState, space: str):
     return max(here, key=lambda n: rank_index(n.rank)) if here else None
 
 
-async def route(cs: ChannelState, author_id: int, text: str, now: float, reply_npc=None):
+async def route(cs: ChannelState, author_id: int, text: str, now: float, reply_npc=None,
+                llm_turn: dict | None = None):
     """Pick which NPC(s) answer this speaker, keeping each person's thread separate.
 
     Face-to-face reaches only the speaker's compartment (earshot). To reach another
@@ -533,7 +797,17 @@ async def route(cs: ChannelState, author_id: int, text: str, now: float, reply_n
     elif not strict and live is not None:
         if is_narration(text):
             return []  # a pure scene/story beat -- the crew note it, but it's no one's cue to reply
-        if cs.pending.get(live.key) or await brain.is_continuation(live, text, "\n".join(cs.history)):
+        # A held errand is still this NPC's cue; no model call. Otherwise the
+        # continuity classifier is an LLM call and has to share the cooldown.
+        if cs.pending.get(live.key):
+            continued = True
+        else:
+            if llm_turn is None:
+                llm_turn = {}
+            if take_llm_slot(author_id, cs.channel_id, llm_turn):
+                return []
+            continued = await brain.is_continuation(live, text, "\n".join(cs.history))
+        if continued:
             npcs = [live]
             set_player_space(cs, author_id, space_of(cs.location_of(live)))
         else:
@@ -598,25 +872,70 @@ def _apply_pending(cs: ChannelState, npc, reply: dict, player_text: str = "") ->
 
 
 async def _post_reply(cs: ChannelState, channel, npc, reply: dict,
-                      speaker_rank: str = "", player_text: str = ""):
+                      speaker_rank: str = "", player_text: str = "",
+                      *, from_player: bool = True, allow_control: bool | None = None):
     """Post one NPC line, apply ship/location changes, schedule any follow-up. Returns
-    the spoken line (for crew-to-crew scanning) or None if nothing could be posted."""
+    the spoken line (for crew-to-crew scanning) or None if nothing could be posted.
+
+    from_player is False when crew are answering crew. That turn can still move
+    the NPC. It cannot change course, speed, alert, or the ship's notes.
+    """
+    if not isinstance(reply, dict):
+        log.warning("dropped non-dict reply for %s", getattr(npc, "display_name", npc))
+        await channel.send(player_failure_message(getattr(npc, "display_name", "")), delete_after=12)
+        return None
+    reply = dict(reply)
+    if not isinstance(reply.get("followup"), str):
+        reply["followup"] = ""
     if not (reply.get("followup") or "").strip() and is_announcement_order(player_text):
         canned = announcement_followup(player_text, cs.plot)
         if canned:
             reply["followup"] = canned
-    if reply.get("followup") and "general quarters" in reply["followup"].lower():
-        reply["followup"] = reply["followup"].replace('"', "")
+    follow = reply.get("followup") or ""
+    if isinstance(follow, str) and "general quarters" in follow.lower():
+        reply["followup"] = follow.replace('"', "")
+    # An empty followup means "no second beat". Do not turn that into "...",
+    # or every ordinary reply grows a stray ellipsis fifteen seconds later.
+    follow_raw = reply.get("followup") or ""
+    if isinstance(follow_raw, str) and follow_raw.strip():
+        safe_follow = sanitize_spoken(follow_raw)
+        if safe_follow is None or safe_follow == "...":
+            log.warning("dropped followup for %s (not posting model or error text)", npc.display_name)
+            reply["followup"] = ""
+        else:
+            reply["followup"] = safe_follow
+    else:
+        reply["followup"] = ""
+    safe_say = sanitize_spoken(reply.get("say") or "")
+    if safe_say is None:
+        log.warning(
+            "dropped reply for %s (not posting model or error text, %s chars)",
+            npc.display_name, len(reply.get("say") or "") if isinstance(reply.get("say"), str) else 0,
+        )
+        await channel.send(player_failure_message(npc.display_name), delete_after=12)
+        return None
+    reply["say"] = safe_say
     if not await speak(cs, channel, npc, reply["say"]):
         return None  # couldn't post at all -> don't mutate ship state for an unseen reply
-    apply_update(cs, reply.get("state_update") or {}, speaker_rank)
+    control, notes_ok = ship_mutation_policy(
+        speaker_rank, from_player=from_player, allow_control=allow_control,
+    )
+    apply_update(
+        cs, reply.get("state_update") or {}, speaker_rank,
+        allow_control=control, allow_notes=notes_ok,
+        player_text=player_text if from_player else "",
+    )
     low = (player_text or "").lower()
     if (
-        can_order_ship(speaker_rank)
+        control
+        and from_player
         and re.search(r"general quarters|battle stations|\bgq\b", low)
         and "secure" not in low
     ):
-        apply_update(cs, {"alert": "general quarters"}, speaker_rank)
+        apply_update(
+            cs, {"alert": "general quarters"}, speaker_rank,
+            allow_control=True, allow_notes=False,
+        )
         cs.plot.add_fact("general quarters, condition Zebra")
         save_plot(cs)
     proposed = (reply.get("location") or "").strip()
@@ -665,8 +984,10 @@ async def _run_crew_chain(cs: ChannelState, channel, calls, spoken: set, ship_su
         except Exception:
             log.exception("crew-chain reply failed for %s", called_npc.display_name)
             continue
-        posted = await _post_reply(cs, channel, called_npc, reply, speaker_rank=caller.rank,
-                                   player_text=caller_text)
+        posted = await _post_reply(
+            cs, channel, called_npc, reply, speaker_rank=caller.rank,
+            player_text=caller_text, from_player=False,
+        )
         if posted is None or is_signoff(posted):
             continue  # nothing posted, or this crew member signed off -> stop the chain here
         for nxt in find_called(posted):  # this crew member may hail yet another
@@ -694,6 +1015,20 @@ async def _sync_guild(guild) -> None:
             return
 
 
+async def _slash_only_in_rp(interaction: discord.Interaction) -> bool:
+    """Every slash command, including /plot, stays inside the configured RP channels."""
+    reason = slash_block_reason(interaction.channel_id)
+    if reason is None:
+        return True
+    log.info("refused slash command outside RP channel %s", interaction.channel_id)
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(reason, ephemeral=True)
+    except discord.HTTPException:
+        log.warning("could not send RP-channel refusal", exc_info=True)
+    return False
+
+
 @bot.event
 async def on_ready():
     for guild in bot.guilds:
@@ -717,7 +1052,7 @@ def _chan(message) -> str:
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
-    if message.channel.id not in config.RP_CHANNEL_IDS:
+    if not in_rp_channel(message.channel.id):
         return
     if not message.content:
         return
@@ -753,8 +1088,14 @@ async def on_message(message: discord.Message):
         save_plot(cs)
 
     reply_npc = await resolve_reply_target(message)
-    npcs = await route(cs, message.author.id, message.content, time.monotonic(), reply_npc)
+    llm_turn = {}
+    npcs = await route(
+        cs, message.author.id, message.content, time.monotonic(), reply_npc, llm_turn,
+    )
     if not npcs:
+        if llm_turn.get("denied"):
+            await message.channel.send(busy_line(llm_turn["denied"]), delete_after=8)
+            return
         called, mentioned = find_addressed_split(message.content)
         hailed = find_hailed_spaces(message.content)
         reached = bool(called or mentioned or hailed or is_group_address(message.content) or reply_npc)
@@ -767,6 +1108,11 @@ async def on_message(message: discord.Message):
                 delete_after=12,
             )
         return
+    if not llm_turn.get("paid"):
+        wait = take_llm_slot(message.author.id, message.channel.id, llm_turn)
+        if wait:
+            await message.channel.send(busy_line(wait), delete_after=8)
+            return
     log.info("%s %s: %r -> %s",
              _chan(message), label, message.content,
              ", ".join(n.display_name for n in npcs))
@@ -792,17 +1138,23 @@ async def on_message(message: discord.Message):
     spoken = {n.key for n in npcs}   # crew who've already answered this turn
     calls = []                       # (called_npc, caller_npc, caller_text) for the crew chain
     speaker_rank = _speaker_rank(message.author)
+    may_order = member_may_order(message.author)
     for npc, reply in zip(npcs, replies):
         if isinstance(reply, Exception):  # LM Studio down, model not loaded, etc.
-            log.warning("Backend error generating reply for %s: %r", npc.display_name, reply)
+            log.warning(
+                "Backend error generating reply for %s",
+                npc.display_name,
+                exc_info=(type(reply), reply, reply.__traceback__),
+            )
             await message.channel.send(
-                f"*(comms with {npc.display_name} are down: {reply})*", delete_after=12
+                player_failure_message(npc.display_name), delete_after=12,
             )
             continue
         try:
             posted = await _post_reply(
                 cs, message.channel, npc, reply,
                 speaker_rank=speaker_rank, player_text=message.content,
+                from_player=True, allow_control=may_order,
             )
             if posted is None:
                 continue
@@ -831,9 +1183,6 @@ async def status(interaction: discord.Interaction):
     await interaction.response.send_message(f"```\n{info}\n```", ephemeral=True)
 
 
-_MEMORY_DENIED = "That needs Manage Messages or an officer rank."
-
-
 def _apply_plot_action(cs: ChannelState, action: str | None, member=None) -> str:
     act = (action or "").strip().lower()
     if act in {"clear", "reset", "wipe"}:
@@ -859,9 +1208,10 @@ async def plot_cmd(interaction: discord.Interaction, action: str = None):
 @bot.command(name="plot")
 async def plot_prefix(ctx: commands.Context, action: str = None):
     """Show or clear the CIC plot. Use when /plot is locked to admins: !plot / !plot clear"""
-    if ctx.channel.id not in config.RP_CHANNEL_IDS:
+    result = plot_command_result(ctx.channel.id, action, ctx.author)
+    if result is None:
         return
-    await ctx.send(_apply_plot_action(channel_state(ctx.channel.id), action, ctx.author))
+    await ctx.send(result)
 
 
 def _pin_mutate(cs: ChannelState, member, action: str, text: str) -> str | None:
@@ -903,9 +1253,13 @@ def _pin_extract_ready(cs: ChannelState, member) -> str | None:
         return denied
     if not history_for_recap(cs.history):
         return "Nothing in-world in this scene to pin."
-    wait = take_memory_llm_slot(cs)
+    wait = memory_llm_wait(cs)
     if wait:
         return f"Pin extract is cooling down. Try again in {wait}s."
+    slot = take_llm_slot(getattr(member, "id", 0) or 0, cs.channel_id, {})
+    if slot:
+        return busy_line(slot)
+    take_memory_llm_slot(cs)
     return None
 
 
@@ -972,7 +1326,12 @@ async def pin_extract_cmd(interaction: discord.Interaction):
         await interaction.response.send_message(ready, ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    await interaction.followup.send(await _pin_extract(cs), ephemeral=True)
+    try:
+        text = await _pin_extract(cs)
+    except Exception:
+        log.exception("pin extract failed")
+        text = "Couldn't pull pins just now."
+    await interaction.followup.send(text, ephemeral=True)
 
 
 bot.tree.add_command(pin_group)
@@ -981,7 +1340,7 @@ bot.tree.add_command(pin_group)
 @bot.command(name="pin")
 async def pin_prefix(ctx: commands.Context, action: str = "list", *, text: str = ""):
     """Episodic pins. !pin list / !pin add <fact> / !pin remove <n> / !pin clear"""
-    if ctx.channel.id not in config.RP_CHANNEL_IDS:
+    if not in_rp_channel(ctx.channel.id):
         return
     cs = channel_state(ctx.channel.id)
     if (action or "list").strip().lower() == "extract":
@@ -989,7 +1348,12 @@ async def pin_prefix(ctx: commands.Context, action: str = "list", *, text: str =
         if ready is not None:
             await ctx.send(ready)
             return
-        await ctx.send(await _pin_extract(cs))
+        try:
+            text = await _pin_extract(cs)
+        except Exception:
+            log.exception("pin extract failed")
+            text = "Couldn't pull pins just now."
+        await ctx.send(text)
         return
     await ctx.send(_pin_mutate(cs, ctx.author, action, text))
 
@@ -1081,9 +1445,13 @@ def recap_gate(cs: ChannelState, member, action: str | None) -> str | None:
         return "Leave the action empty to write the log, or use clear to wipe it."
     if not cs.history:
         return "Nothing has happened to log yet."
-    wait = take_memory_llm_slot(cs)
+    wait = memory_llm_wait(cs)
     if wait:
         return f"Recap is cooling down. Try again in {wait}s."
+    slot = take_llm_slot(getattr(member, "id", 0) or 0, cs.channel_id, {})
+    if slot:
+        return busy_line(slot)
+    take_memory_llm_slot(cs)
     return None
 
 
@@ -1136,20 +1504,30 @@ async def recap(interaction: discord.Interaction, action: str = None):
         await interaction.response.send_message(quick, ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    await interaction.followup.send(await run_recap(cs), ephemeral=True)
+    try:
+        text = await run_recap(cs)
+    except Exception:
+        log.exception("recap failed")
+        text = "Couldn't write the ship's log just now."
+    await interaction.followup.send(text, ephemeral=True)
 
 
 @bot.command(name="recap")
 async def recap_prefix(ctx: commands.Context, action: str = None):
     """Write or clear the ship's log. !recap / !recap clear"""
-    if ctx.channel.id not in config.RP_CHANNEL_IDS:
+    if not in_rp_channel(ctx.channel.id):
         return
     cs = channel_state(ctx.channel.id)
     quick = recap_gate(cs, ctx.author, action)
     if quick is not None:
         await ctx.send(quick)
         return
-    await ctx.send(await run_recap(cs))
+    try:
+        text = await run_recap(cs)
+    except Exception:
+        log.exception("recap failed")
+        text = "Couldn't write the ship's log just now."
+    await ctx.send(text)
 
 
 BOT_LOG_FILE = str(config.BASE_DIR / "bot.log")

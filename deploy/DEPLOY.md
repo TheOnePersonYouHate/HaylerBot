@@ -115,6 +115,33 @@ The image never bakes in `.env` (it's excluded) — secrets come in at runtime v
 
 ---
 
+## 8. Oracle Cloud cloud-init (optional)
+
+`deploy/make_cloud_init.py` builds a paste-in boot script (`deploy/oracle-cloud-init.sh`, gitignored) for a fresh Ubuntu 24.04 VM. It embeds the bot code. It does **not** read your project `.env`, and it does **not** put your Discord token or xAI key into that script unless you opt in.
+
+Default (placeholders only):
+
+```bash
+python deploy/make_cloud_init.py
+```
+
+Boot the VM, then SSH in and fill `/opt/naval-rp-bot/.env` (`DISCORD_TOKEN`, `XAI_API_KEY`, `RP_CHANNEL_ID`). The script enables the service and leaves it stopped until you do:
+
+```bash
+sudo systemctl start naval-rp-bot
+```
+
+To bake secrets in on purpose, put them in a file that is not committed and point the generator at it:
+
+```bash
+cp .env.example deploy/secrets.env   # then edit; deploy/secrets.env is gitignored
+python deploy/make_cloud_init.py --secrets-file deploy/secrets.env
+```
+
+That generated script contains the token and key. It is gitignored. Do not commit it, and do not paste it into a ticket. `--no-secrets` forces placeholders even if you also pass `--secrets-file`.
+
+Prefer the systemd steps above when you can clone the repo on the VM. Cloud-init is only for a host where you cannot.
+
 ## Notes
 - **Privacy:** on this host everything goes through xAI (no local/private model).
   Your home PC setup still runs local-first when you use it there.

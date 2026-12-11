@@ -43,10 +43,13 @@ Player space comes from narration (`*In CIC*`, `*heads to engineering*`) or, on 
 
 The model may emit JSON (`say`, `followup`, `location`, `pending`, `state_update`). The bot applies it with checks:
 
-- **Helm / alert** — stripped unless the speaker is warrant or above. Notes still apply.
-- **Location** — ignored unless this turn is a movement order, a follow-up arrival, or the same space (no teleport on banter). `to CIC` counts as movement.
+- **Helm / alert** — stripped unless the speaker is warrant or above, or their Discord role ID is listed in `OFFICER_ROLE_IDS`. Heading and speed have to be real numbers in range. Anything else is logged and dropped.
+- **Notes** — length-capped, one line, mentions and backticks stripped. An officer's note still applies. A junior note applies only when it echoes the line they just typed, and it cannot smuggle course, speed, or general quarters. Crew answering crew do not write notes or move the ship.
+- **Location** — ignored unless this turn is a movement order, a follow-up arrival, or the same space (no teleport on banter). `to CIC` counts as movement. Crew-to-crew movement still works; it does not change the ship.
 - **Pending** — stored per NPC, persisted, injected every call. Arrival stays at the door until `Enter` / `as you were` / `belay`.
 - **Plot** — player contact language and *officer* notes write tracks. Junior-enlisted model notes cannot invent ghosts.
+- **Backend errors** — the channel gets a short dead-air line. The exception stays in the log.
+- **LLM flood** — player-triggered model calls (replies, the continuity check, `/recap`, `/pin extract`) share a per-user and per-channel cooldown. Idle and shutdown recap do not.
 
 ## Persistence
 
@@ -63,7 +66,7 @@ Each RP channel has its own world. Writes are atomic (temp file, then replace). 
 | `pins.json` | Episodic pins for the channel (≤12, ≤200 characters) |
 | `scene.json` | Last ~32 in-world lines, written on idle recap and shutdown, restored into RAM on load |
 
-`/plot clear`, pin edits, and chronicle clears require **Manage Messages** or an officer rank (warrant and above). `/recap` and `/pin extract` share a cooldown so those LLM calls cannot be spammed. Recap and pin extract drop OOC, commands, and meta such as “plot cleared”.
+Slash and prefix commands run only in `RP_CHANNEL_ID`. `/plot clear`, pin edits, and chronicle clears require **Manage Messages**, **Administrator**, a role ID in `OFFICER_ROLE_IDS` or `ADMIN_ROLE_IDS`, or an officer rank by role name (warrant and above). Rank-name matching stays on when the ID lists are empty. `!plot` with no action stays usable in those channels for testers. `/recap` and `/pin extract` share a cooldown, and every player-triggered LLM call also respects `LLM_USER_COOLDOWN` / `LLM_CHANNEL_COOLDOWN`. Recap and pin extract drop OOC, commands, and meta such as “plot cleared”.
 
 `.env` holds tokens and channel IDs. It is not in git.
 
@@ -81,6 +84,7 @@ From the repo root, with a dummy token in the environment (the suite sets one):
 python tests/test_scene_state.py
 python tests/test_plot.py
 python tests/test_memory.py
+python tests/test_security.py
 ```
 
 These cover addressing, earshot, authority, pending, movement, the 1MC kit, the plot parser, pins, player locations, the scene seed, and the prompt prefix order. They do not need Discord or a GPU.

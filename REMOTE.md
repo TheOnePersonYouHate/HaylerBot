@@ -79,6 +79,6 @@ GPU cloud 24/7; RDP as remote design; second bot on desktop; public port-forward
 
 ## Open questions
 
-- Officer role IDs for `/llm` (and any `/bot restart`).
+- Officer role IDs for `/llm` (and any `/bot restart`). Destructive commands and helm orders already read `OFFICER_ROLE_IDS` and `ADMIN_ROLE_IDS`, with rank-name matching as the fallback.
 - Whether wake-from-travel is worth the desktop power draw.
 - Backup of laptop JSON state (ship, plot, log) if the laptop disk fails.

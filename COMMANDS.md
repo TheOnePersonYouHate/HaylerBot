@@ -2,6 +2,14 @@
 
 The crew answer in the RP channel. Slash commands are ephemeral (only you see them). Prefix commands (`!plot`) post in the channel.
 
+Slash and prefix commands (`/plot`, `!plot`, `/pin`, `!pin`, `/recap`, `!recap`, `/status`, `/crew`, `/where`, `/roster`) run only in the channels listed in `RP_CHANNEL_ID`. Outside those channels the bot stays quiet on `!` commands and tells you, privately, that a slash command is in the wrong place.
+
+`!plot` with no extra word still shows the plot for testers in an RP channel when slash commands are locked to admins. `!plot clear` and `/plot action:clear` do not: clearing is destructive.
+
+Destructive commands need one of: **Manage Messages**, **Administrator**, a Discord role whose ID is in `OFFICER_ROLE_IDS` or `ADMIN_ROLE_IDS`, or a role whose *name* is a warrant-or-above rank. Name matching is the fallback, so a server that only uses rank-named roles keeps working with those ID lists left blank. `ADMIN_ROLE_IDS` can clear state. It does not by itself give helm orders. `OFFICER_ROLE_IDS` does both.
+
+Talking to the crew is rate-limited per person (`LLM_USER_COOLDOWN`, default 8 seconds) and per channel (`LLM_CHANNEL_COOLDOWN`, default 2 seconds). One message that hails several people is one turn. `/recap` and `/pin extract` keep their longer shared cooldown on top of that.
+
 If a new slash command is missing on a server, an admin must enable it: **Server Settings → Integrations → Hayler Bot**. New commands often default to admins-only.
 
 ## Slash commands
@@ -9,7 +17,7 @@ If a new slash command is missing on a server, an admin must enable it: **Server
 | Command | Who sees it | What it does |
 |---|---|---|
 | `/plot` | You only | Show the CIC plot (contacts + last facts) |
-| `/plot action:clear` | You only | Wipe all contacts and facts. Needs Manage Messages or an officer rank |
+| `/plot action:clear` | You only | Wipe all contacts and facts. Needs Manage Messages, Administrator, a configured officer/admin role ID, or an officer rank |
 | `/pin list` | You only | Episodic pins for this channel. Needs Manage Messages or an officer rank |
 | `/pin add` | You only | Pin a short in-world fact (≤200 characters, ≤12). Needs Manage Messages or an officer rank |
 | `/pin remove` | You only | Remove one pin by number or by words. Same gate as add |
